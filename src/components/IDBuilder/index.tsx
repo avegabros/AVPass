@@ -435,6 +435,7 @@ export default function IDBuilder({ editingID, onEditSaved, pendingTemplate, onT
   const [showEmpDrop,      setShowEmpDrop]       = React.useState(false);
   const [empResults,       setEmpResults]        = React.useState<EmployeeRecord[]>([]);
   const [empLoading,       setEmpLoading]        = React.useState(false);
+  const [empNeedsSync,     setEmpNeedsSync]      = React.useState(false);
   const empDebounceRef = React.useRef<ReturnType<typeof setTimeout>|null>(null);
 
   const fetchEmployees = React.useCallback((query: string) => {
@@ -447,6 +448,7 @@ export default function IDBuilder({ editingID, onEditSaved, pendingTemplate, onT
         const res = await fetch(`${API_URL}/employees?${params}`);
         if (!res.ok) throw new Error('fetch failed');
         const data = await res.json();
+        setEmpNeedsSync(data.isSynced === false && (data.localTotal ?? 0) === 0);
         const list: EmployeeRecord[] = (Array.isArray(data) ? data : (data.data ?? [])).map((e: any) => ({
           id: Number(e.id),
           name: e.full_name ?? '',
@@ -1573,7 +1575,12 @@ export default function IDBuilder({ editingID, onEditSaved, pendingTemplate, onT
                         <Loader2 size={14} style={{animation:'spin 1s linear infinite'}}/> Searching...
                       </li>
                     )}
-                    {!empLoading && empResults.length===0 && empSearch.trim().length>0 && (
+                    {!empLoading && empNeedsSync && (
+                      <li style={{padding:'14px',textAlign:'center',color:'#d97706',fontSize:'12px'}}>
+                        Employee directory not synced yet. Open <strong>Load Database</strong> and click <strong>Sync from HRIS</strong>.
+                      </li>
+                    )}
+                    {!empLoading && !empNeedsSync && empResults.length===0 && empSearch.trim().length>0 && (
                       <li style={{padding:'14px',textAlign:'center',color:'#94a3b8',fontSize:'12px'}}>No employees found for "{empSearch}"</li>
                     )}
                     {empResults.map(r=>(
