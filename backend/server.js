@@ -9,131 +9,27 @@ import multer from 'multer';
 import axios from 'axios';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import * as Minio from 'minio';
+import {
+  isGoogleDriveConfigured,
+  getDriveConfigSummary,
+  ensureAvpassRootFolder,
+  uploadBufferToDrive,
+  uploadBase64ToDrive,
+  getDriveFileMetadata,
+  getDriveFileStream,
+  findFileInAvpassPath,
+} from './googleDrive.js';
 
 // Recreate __dirname for ES Modules
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Initialize MinIO client
-let minioClient = null;
-if (process.env.MINIO_ENDPOINT) {
-  minioClient = new Minio.Client({
-    endPoint: process.env.MINIO_ENDPOINT,
-    port: parseInt(process.env.MINIO_PORT || '443', 10),
-    useSSL: process.env.MINIO_USE_SSL === 'true',
-    accessKey: process.env.MINIO_ACCESS_KEY || '',
-    secretKey: process.env.MINIO_SECRET_KEY || '',
-    region: process.env.MINIO_REGION || 'abas-ph'
-  });
-  console.log('[MinIO] Client initialized for:', process.env.MINIO_ENDPOINT);
+// Initialize Google Drive storage summary
+const driveSummary = getDriveConfigSummary();
+if (driveSummary.configured) {
+  console.log(`[GDrive] Configured (root=${driveSummary.rootFolderName}, app=${driveSummary.appFolderName}, user=${driveSummary.storageUser})`);
 } else {
-  console.log('[MinIO] Client NOT initialized (MINIO_ENDPOINT missing)');
-}
-
-async function uploadBase64ToMinio(base64Str, filename) {
-  if (!minioClient || !base64Str) return base64Str;
-  try {
-    const matches = base64Str.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-    if (!matches || matches.length !== 3) {
-      return base64Str;
-    }
-    const contentType = matches[1];
-    const buffer = Buffer.from(matches[2], 'base64');
-    const bucketName = process.env.MINIO_BUCKET || 'company-id';
-    const year = new Date().getFullYear();
-    const objectName = `ids/${year}/${filename}`;
-    
-    const exists = await minioClient.bucketExists(bucketName).catch(() => false);
-    if (!exists) {
-      await minioClient.makeBucket(bucketName, process.env.MINIO_REGION || 'abas-ph');
-      console.log(`[MinIO] Created bucket: ${bucketName}`);
-    }
-
-    try {
-      const policy = JSON.stringify({
-        Version: '2012-10-17',
-        Statement: [
-          {
-            Effect: 'Allow',
-            Principal: { AWS: ['*'] },
-            Action: ['s3:GetObject'],
-            Resource: [`arn:aws:s3:::${bucketName}/*`]
-          }
-        ]
-      });
-      await minioClient.setBucketPolicy(bucketName, policy);
-    } catch (policyErr) {
-      console.log('[MinIO] Note: Could not set bucket policy:', policyErr.message);
-    }
-
-    await minioClient.putObject(bucketName, objectName, buffer, buffer.length, {
-      'Content-Type': contentType
-    });
-    
-    const publicUrl = `${process.env.MINIO_PUBLIC_URL || `https://${process.env.MINIO_ENDPOINT}`}/${bucketName}/${objectName}`;
-    console.log(`[MinIO] Uploaded ${objectName} successfully: ${publicUrl}`);
-    return publicUrl;
-  } catch (err) {
-    console.error('[MinIO] Upload failed:', err.message);
-    return base64Str;
-  }
-}
-
-async function uploadBufferToMinio(buffer, objectName, contentType) {
-  if (!minioClient) return null;
-  const bucketName = process.env.MINIO_BUCKET || 'company-id';
-  try {
-    const exists = await minioClient.bucketExists(bucketName).catch(() => false);
-    if (!exists) {
-      await minioClient.makeBucket(bucketName, process.env.MINIO_REGION || 'abas-ph');
-      console.log(`[MinIO] Created bucket: ${bucketName}`);
-    }
-
-    try {
-      const policy = JSON.stringify({
-        Version: '2012-10-17',
-        Statement: [
-          {
-            Effect: 'Allow',
-            Principal: { AWS: ['*'] },
-            Action: ['s3:GetObject'],
-            Resource: [`arn:aws:s3:::${bucketName}/*`]
-          }
-        ]
-      });
-      await minioClient.setBucketPolicy(bucketName, policy);
-    } catch (policyErr) {
-      console.log('[MinIO] Note: Could not set bucket policy:', policyErr.message);
-    }
-
-    await minioClient.putObject(bucketName, objectName, buffer, buffer.length, {
-      'Content-Type': contentType
-    });
-
-    const publicUrl = `${process.env.MINIO_PUBLIC_URL || `https://${process.env.MINIO_ENDPOINT}`}/${bucketName}/${objectName}`;
-    console.log(`[MinIO] Uploaded to abas/${objectName} successfully: ${publicUrl}`);
-    return publicUrl;
-  } catch (err) {
-    console.error('[MinIO] Upload to bucket abas failed:', err.message);
-    throw err;
-  }
-}
-
-async function uploadBase64ToAbasMinio(base64Str, objectName, contentType) {
-  if (!minioClient || !base64Str) return base64Str;
-  try {
-    const matches = base64Str.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-    if (!matches || matches.length !== 3) {
-      return base64Str;
-    }
-    const actualContentType = contentType || matches[1];
-    const buffer = Buffer.from(matches[2], 'base64');
-    return await uploadBufferToMinio(buffer, objectName, actualContentType);
-  } catch (err) {
-    console.error('[MinIO] Base64 upload to abas failed:', err.message);
-    return base64Str;
-  }
+  console.log('[GDrive] Client NOT initialized (credentials missing — set GOOGLE_DRIVE_CREDENTIALS_JSON or backend/config/google-service-account.json)');
 }
 
 const app = express();
@@ -322,32 +218,27 @@ app.get(/^\/images\/(.*)/, async (req, res) => {
   // Ensure local subdirectory exists
   fs.mkdirSync(path.dirname(localPath), { recursive: true });
 
-  // 1.5. Try fetching from MinIO first
-  if (minioClient) {
-    const bucketName = process.env.MINIO_BUCKET || 'company-id';
-    
-    // Check direct key first, then fall back to possible legacy prefixes if it's just a filename
+  // 1.5. Try fetching from Google Drive (/ABAS/avpass) first
+  if (isGoogleDriveConfigured()) {
     const isFlatFile = !relativePath.includes('/');
     const keysToCheck = isFlatFile ? [
       relativePath,
-      `hr/avatar/${relativePath}`,
-      `hr/employee_pictures/${relativePath}`,
-      `users/signatures/${relativePath}`,
-      `hr/signatures/${relativePath}`,
-      `hr/signature/${relativePath}`,
-      `signatures/${relativePath}`,
-      `signature/${relativePath}`,
-      `users/signature/${relativePath}`
+      `uploads/${relativePath}`,
+      `raw/${relativePath}`,
     ] : [relativePath];
 
-    let foundInMinio = false;
-    for (const objectKey of keysToCheck) {
+    let foundInDrive = false;
+    for (const driveKey of keysToCheck) {
       try {
-        console.log(`[PROXY] Checking MinIO: ${bucketName}/${objectKey}`);
-        const stream = await minioClient.getObject(bucketName, objectKey);
+        const fileMeta = await findFileInAvpassPath(driveKey);
+        if (!fileMeta?.id) continue;
+
+        const stream = await getDriveFileStream(fileMeta.id);
+        if (!stream) continue;
+
         const ext = path.extname(relativePath).toLowerCase();
-        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
-        if (mime[ext]) res.setHeader('Content-Type', mime[ext]);
+        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
+        res.setHeader('Content-Type', fileMeta.mimeType || mime[ext] || 'application/octet-stream');
 
         const writer = fs.createWriteStream(localPath);
         stream.pipe(writer);
@@ -355,14 +246,14 @@ app.get(/^\/images\/(.*)/, async (req, res) => {
           writer.on('finish', resolve);
           writer.on('error', reject);
         });
-        console.log(`[PROXY] Cached from MinIO: ${relativePath} (via key ${objectKey})`);
-        foundInMinio = true;
+        console.log(`[PROXY] Cached from Google Drive: ${relativePath} (via ${driveKey})`);
+        foundInDrive = true;
         break;
-      } catch (minioErr) {
-        console.log(`[PROXY] MinIO check failed for ${objectKey}: ${minioErr.message}`);
+      } catch (driveErr) {
+        console.log(`[PROXY] GDrive check failed for ${driveKey}: ${driveErr.message}`);
       }
     }
-    if (foundInMinio) {
+    if (foundInDrive) {
       return res.sendFile(localPath);
     }
   }
@@ -435,8 +326,71 @@ app.use((req, res, next) => {
   next();
 });
 
+// ── Google Drive Storage Proxy & Folder Initialization ──
+app.get('/api/drive/status', async (req, res) => {
+  const summary = getDriveConfigSummary();
+  if (req.query.verify === 'true' && summary.configured) {
+    try {
+      const folders = await ensureAvpassRootFolder();
+      return res.json({ ...getDriveConfigSummary(), connected: true, folders });
+    } catch (err) {
+      return res.status(502).json({ ...getDriveConfigSummary(), connected: false, error: err.message });
+    }
+  }
+  res.json(summary);
+});
+
+app.post('/api/drive/init', async (req, res) => {
+  if (!isGoogleDriveConfigured()) {
+    return res.status(400).json({
+      error: 'Google Drive credentials are not configured. Set GOOGLE_DRIVE_CREDENTIALS_JSON or place backend/config/google-service-account.json.',
+    });
+  }
+  try {
+    const folders = await ensureAvpassRootFolder();
+    res.json({ success: true, ...folders });
+  } catch (err) {
+    console.error('[GDrive] Folder initialization failed:', err.message);
+    res.status(502).json({ error: err.message || 'Failed to initialize Google Drive folders' });
+  }
+});
+
+app.get(['/api/drive/files/:fileId', '/api/drive/files/:fileId/:filename'], async (req, res) => {
+  const { fileId } = req.params;
+  if (!fileId) return res.status(400).send('Missing file ID');
+  if (!isGoogleDriveConfigured()) return res.status(503).send('Google Drive not configured');
+
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  try {
+    const meta = await getDriveFileMetadata(fileId);
+    if (!meta || meta.trashed) {
+      return res.status(404).send('File not found in Google Drive');
+    }
+    const stream = await getDriveFileStream(fileId);
+    if (!stream) {
+      return res.status(404).send('File stream unavailable');
+    }
+
+    const fileName = req.params.filename || meta.name || 'file';
+    res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${String(fileName).replace(/"/g, '')}"`);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (meta.size) res.setHeader('Content-Length', meta.size);
+
+    stream.on('error', (err) => {
+      console.error(`[GDrive] Stream error for ${fileId}:`, err.message);
+      if (!res.headersSent) res.status(500).send('Google Drive stream error');
+    });
+    stream.pipe(res);
+  } catch (err) {
+    const status = err?.code === 404 || err?.response?.status === 404 ? 404 : 502;
+    console.error(`[GDrive] Proxy error for ${fileId}:`, err.message);
+    if (!res.headersSent) res.status(status).send(status === 404 ? 'File not found' : 'Failed to fetch file from Google Drive');
+  }
+});
+
 // Image Upload
-app.post('/api/upload', upload.single('file'), (req, res) => {
+app.post('/api/upload', upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file received' });
   const employeeName = (req.body.employeeName || 'unknown')
     .toLowerCase()
@@ -450,8 +404,47 @@ app.post('/api/upload', upload.single('file'), (req, res) => {
   const newPath = path.join(IMAGES_PATH, newFilename);
   fs.renameSync(req.file.path, newPath);
   console.log(`[IMAGE SAVED] ${newFilename}`);
+
+  if (isGoogleDriveConfigured()) {
+    try {
+      const buffer = fs.readFileSync(newPath);
+      const uploaded = await uploadBufferToDrive(buffer, ['uploads'], newFilename, req.file.mimetype || 'image/png');
+      if (uploaded?.proxyUrl) {
+        return res.json({ url: uploaded.proxyUrl, localUrl: `/images/${newFilename}`, fileId: uploaded.fileId });
+      }
+    } catch (driveErr) {
+      console.error('[IMAGE UPLOAD] Google Drive upload failed, using local fallback:', driveErr.message);
+    }
+  }
+
   res.json({ url: `/images/${newFilename}` });
 });
+
+async function saveRequestAsset(file, folderSegments, fileName, fallbackExt) {
+  const ext = path.extname(file.originalname).toLowerCase() || fallbackExt;
+  const fullFileName = `${fileName}${ext}`;
+  const contentType = file.mimetype || (ext === '.pdf' ? 'application/pdf' : 'image/png');
+  const buffer = fs.readFileSync(file.path);
+
+  if (isGoogleDriveConfigured()) {
+    try {
+      const uploaded = await uploadBufferToDrive(buffer, folderSegments, fullFileName, contentType);
+      fs.unlinkSync(file.path);
+      return uploaded?.proxyUrl || null;
+    } catch (err) {
+      fs.unlinkSync(file.path);
+      throw err;
+    }
+  }
+
+  // Fallback to local storage when Google Drive is not configured
+  const relDir = path.join(...folderSegments);
+  const targetDir = path.join(IMAGES_PATH, relDir);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const targetPath = path.join(targetDir, fullFileName);
+  fs.renameSync(file.path, targetPath);
+  return `/images/${folderSegments.join('/')}/${fullFileName}`;
+}
 
 app.post('/api/id-requests/upload', upload.fields([
   { name: 'picture', maxCount: 1 },
@@ -474,35 +467,18 @@ app.post('/api/id-requests/upload', upload.fields([
     };
 
     const files = req.files || {};
+    const folderSegments = ['raw', cleanedName];
 
     if (files.picture && files.picture[0]) {
-      const file = files.picture[0];
-      const ext = path.extname(file.originalname).toLowerCase() || '.png';
-      const objectName = `raw/${cleanedName}/picture${ext}`;
-      const buffer = fs.readFileSync(file.path);
-      const contentType = file.mimetype || 'image/png';
-      urls.pictureUrl = await uploadBufferToMinio(buffer, objectName, contentType);
-      fs.unlinkSync(file.path);
+      urls.pictureUrl = await saveRequestAsset(files.picture[0], folderSegments, 'picture', '.png');
     }
 
     if (files.signature && files.signature[0]) {
-      const file = files.signature[0];
-      const ext = path.extname(file.originalname).toLowerCase() || '.png';
-      const objectName = `raw/${cleanedName}/signature${ext}`;
-      const buffer = fs.readFileSync(file.path);
-      const contentType = file.mimetype || 'image/png';
-      urls.signatureUrl = await uploadBufferToMinio(buffer, objectName, contentType);
-      fs.unlinkSync(file.path);
+      urls.signatureUrl = await saveRequestAsset(files.signature[0], folderSegments, 'signature', '.png');
     }
 
     if (files.supportingDoc && files.supportingDoc[0]) {
-      const file = files.supportingDoc[0];
-      const ext = path.extname(file.originalname).toLowerCase() || '.pdf';
-      const objectName = `raw/${cleanedName}/employee-docs${ext}`;
-      const buffer = fs.readFileSync(file.path);
-      const contentType = file.mimetype || 'application/pdf';
-      urls.supportingDocUrl = await uploadBufferToMinio(buffer, objectName, contentType);
-      fs.unlinkSync(file.path);
+      urls.supportingDocUrl = await saveRequestAsset(files.supportingDoc[0], folderSegments, 'employee-docs', '.pdf');
     }
 
     res.json(urls);
@@ -782,8 +758,26 @@ app.get('/api/verify/:token', async (req, res) => {
 });
 
 // ── Company Logo ──
-app.get('/api/company-logo', (req, res) => {
-  res.redirect('https://minio-api.abas.ph/company-logo/av.png');
+app.get('/api/company-logo', async (req, res) => {
+  const localLogo = path.join(IMAGES_PATH, 'company-logo', 'av.png');
+  if (fs.existsSync(localLogo)) {
+    return res.sendFile(localLogo);
+  }
+  if (isGoogleDriveConfigured()) {
+    try {
+      const driveLogo = await findFileInAvpassPath('company-logo/av.png');
+      if (driveLogo?.id) {
+        const stream = await getDriveFileStream(driveLogo.id);
+        if (stream) {
+          res.setHeader('Content-Type', driveLogo.mimeType || 'image/png');
+          return stream.pipe(res);
+        }
+      }
+    } catch (err) {
+      console.log('[LOGO] Google Drive lookup failed:', err.message);
+    }
+  }
+  res.redirect(process.env.COMPANY_LOGO_URL || 'https://abas.avegabros.org/assets/images/logo.png');
 });
 
 // ── Verification Page (served at /verify/:token) ──
@@ -844,7 +838,7 @@ app.get('/verify/:token', (req, res) => {
 <body>
   <div class="card" id="card">
     <div class="logo" id="logo-wrap">
-      <img src="https://minio-api.abas.ph/company-logo/av.png" id="company-logo-img" alt="" style="max-width:80px;max-height:80px;object-fit:contain;border-radius:8px"/>
+      <img src="/api/company-logo" id="company-logo-img" alt="" style="max-width:80px;max-height:80px;object-fit:contain;border-radius:8px"/>
       <div id="logo-fallback" class="logo-fallback" style="display:none">🛡</div>
     </div>
     <div class="brand">AVPass ID Verification</div>
@@ -867,7 +861,7 @@ app.get('/verify/:token', (req, res) => {
       wrap.className = 'logo';
       var img = document.createElement('img');
       img.id = 'company-logo-img';
-      img.src = 'https://minio-api.abas.ph/company-logo/av.png';
+      img.src = '/api/company-logo';
       img.style.cssText = 'max-width:80px;max-height:80px;object-fit:contain;border-radius:8px';
       var fb = document.createElement('div');
       fb.className = 'logo-fallback';
@@ -1142,7 +1136,7 @@ app.post('/api/saved-ids', async (req, res) => {
   newEntry.abasEmployeeId = newEntry.abasEmployeeId || null;
   newEntry.active = true;
 
-  // Upload to MinIO bucket 'abas' under employees/employee-id folder
+  // Upload to Google Drive under /ABAS/avpass/employees/<employee-id>
   const empIdFolder = newEntry.empCode || newEntry.abasEmployeeId || newEntry.employeeName || 'unknown';
   const cleanedEmpId = String(empIdFolder)
     .toLowerCase()
@@ -1152,18 +1146,19 @@ app.post('/api/saved-ids', async (req, res) => {
     .replace(/^_|_$/g, '');
 
   const timestamp = Date.now();
+  const empFolderSegments = ['employees', cleanedEmpId];
 
   if (newEntry.frontImg && newEntry.frontImg.startsWith('data:')) {
-    newEntry.frontImg = await uploadBase64ToAbasMinio(newEntry.frontImg, `employees/${cleanedEmpId}/company_id_front_${timestamp}.png`, 'image/png');
+    newEntry.frontImg = await uploadBase64ToDrive(newEntry.frontImg, empFolderSegments, `company_id_front_${timestamp}.png`, 'image/png');
   }
   if (newEntry.backImg && newEntry.backImg.startsWith('data:')) {
-    newEntry.backImg = await uploadBase64ToAbasMinio(newEntry.backImg, `employees/${cleanedEmpId}/company_id_back_${timestamp}.png`, 'image/png');
+    newEntry.backImg = await uploadBase64ToDrive(newEntry.backImg, empFolderSegments, `company_id_back_${timestamp}.png`, 'image/png');
   }
   if (newEntry.avatarImg && newEntry.avatarImg.startsWith('data:')) {
-    newEntry.avatarImg = await uploadBase64ToAbasMinio(newEntry.avatarImg, `employees/${cleanedEmpId}/avatar_${timestamp}.png`, 'image/png');
+    newEntry.avatarImg = await uploadBase64ToDrive(newEntry.avatarImg, empFolderSegments, `avatar_${timestamp}.png`, 'image/png');
   }
   if (newEntry.signatureImg && newEntry.signatureImg.startsWith('data:')) {
-    newEntry.signatureImg = await uploadBase64ToAbasMinio(newEntry.signatureImg, `employees/${cleanedEmpId}/signature_${timestamp}.png`, 'image/png');
+    newEntry.signatureImg = await uploadBase64ToDrive(newEntry.signatureImg, empFolderSegments, `signature_${timestamp}.png`, 'image/png');
   }
 
   // Deactivate previous active saved IDs for the same employee
@@ -1203,18 +1198,19 @@ app.patch('/api/saved-ids/:id', async (req, res) => {
       .replace(/^_|_$/g, '');
 
     const timestamp = Date.now();
+    const empFolderSegments = ['employees', cleanedEmpId];
 
     if (updates.frontImg && updates.frontImg.startsWith('data:')) {
-      updates.frontImg = await uploadBase64ToAbasMinio(updates.frontImg, `employees/${cleanedEmpId}/company_id_front_${timestamp}.png`, 'image/png');
+      updates.frontImg = await uploadBase64ToDrive(updates.frontImg, empFolderSegments, `company_id_front_${timestamp}.png`, 'image/png');
     }
     if (updates.backImg && updates.backImg.startsWith('data:')) {
-      updates.backImg = await uploadBase64ToAbasMinio(updates.backImg, `employees/${cleanedEmpId}/company_id_back_${timestamp}.png`, 'image/png');
+      updates.backImg = await uploadBase64ToDrive(updates.backImg, empFolderSegments, `company_id_back_${timestamp}.png`, 'image/png');
     }
     if (updates.avatarImg && updates.avatarImg.startsWith('data:')) {
-      updates.avatarImg = await uploadBase64ToAbasMinio(updates.avatarImg, `employees/${cleanedEmpId}/avatar_${timestamp}.png`, 'image/png');
+      updates.avatarImg = await uploadBase64ToDrive(updates.avatarImg, empFolderSegments, `avatar_${timestamp}.png`, 'image/png');
     }
     if (updates.signatureImg && updates.signatureImg.startsWith('data:')) {
-      updates.signatureImg = await uploadBase64ToAbasMinio(updates.signatureImg, `employees/${cleanedEmpId}/signature_${timestamp}.png`, 'image/png');
+      updates.signatureImg = await uploadBase64ToDrive(updates.signatureImg, empFolderSegments, `signature_${timestamp}.png`, 'image/png');
     }
 
     data[idx] = { ...data[idx], ...updates };

@@ -30,3 +30,6 @@ dist-ssr
 
 # Synced local employee cache (runtime data)
 backend/data/employees.json
+
+# Google Drive service account credentials
+backend/config/google-service-account.json

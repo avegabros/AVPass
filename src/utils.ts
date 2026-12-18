@@ -6,11 +6,24 @@ export function resolveImg(url: string | null | undefined): string | null {
   if (!u) return null;
   if (u.startsWith('data:')) return u;
   if (u.startsWith('/images/')) return u;
+  if (u.startsWith('/api/drive/')) return u;
+
+  // Preserve proxy path if full URL points to /api/drive/files/...
+  const driveProxyIdx = u.indexOf('/api/drive/files/');
+  if (driveProxyIdx !== -1) {
+    return u.substring(driveProxyIdx);
+  }
+
+  // Handle direct Google Drive share/file URLs
+  const gdriveMatch = u.match(/drive\.google\.com\/(?:file\/d\/|open\?id=)([a-zA-Z0-9_-]+)/);
+  if (gdriveMatch?.[1]) {
+    return `/api/drive/files/${gdriveMatch[1]}`;
+  }
   
   // Extract filename/path (strip query string and hashes)
   const cleanUrl = u.split('?')[0].split('#')[0];
   
-  // If it's a MinIO URL, preserve the key relative to the bucket name (abas)
+  // If it's a legacy MinIO URL, preserve the key relative to the bucket name (abas)
   try {
     const bucketName = 'abas';
     const bucketIdx = cleanUrl.indexOf('/' + bucketName + '/');

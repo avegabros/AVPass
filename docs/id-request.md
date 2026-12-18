@@ -90,7 +90,7 @@ To test the complete flow, you will need access to user accounts with the follow
    - The custom files will render immediately on the design canvas.
 6. Click **Save ID**:
    - The frontend will automatically convert the designed card layout and any uploaded custom assets (avatar/signature overrides) and save them.
-   - The backend uploads these custom assets to the MinIO server bucket (configured under `MINIO_BUCKET`) under `employees/{employee_id}/avatar.png` and `employees/{employee_id}/signature.png`, replacing raw base64 data with public MinIO URLs.
+   - The backend uploads these custom assets to Google Drive under `/ABAS/avpass/employees/{employee_id}/avatar_{timestamp}.png` and `/ABAS/avpass/employees/{employee_id}/signature_{timestamp}.png`, replacing raw base64 data with `/api/drive/files/...` proxy URLs.
 7. Once printing is complete, go back to the IT ticket in ABAS-V2 and click **Done Work** (status changes to **`Done`**).
    - *This triggers the sync webhook.*
    - *ABAS automatically calls fluffy-adventure to download the generated front/back ID images, caches the image URLs locally, and updates the Company ID Request status to **`PRINTED`**.*
