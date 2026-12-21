@@ -5,17 +5,19 @@ import type { ActiveSection } from '../types';
 interface Props {
   savedIDs: any[];
   employeeDatabase: any[];
+  employeeCount?: number;
   onNavigate: (section: ActiveSection) => void;
 }
 
-export default function HomePage({ savedIDs, employeeDatabase, onNavigate }: Props) {
+export default function HomePage({ savedIDs, employeeDatabase, employeeCount, onNavigate }: Props) {
+  const totalEmployees = employeeCount ?? employeeDatabase.length;
   const now = new Date();
   const timeStr = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
   const dateStr = now.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 
   const stats = [
-    { label: 'Database Records', value: employeeDatabase.length, icon: <FileSpreadsheet size={20}/>, color: '#10b981', bg: '#10b98115', section: 'database' as ActiveSection, trend: employeeDatabase.length + ' loaded' },
-    { label: 'Saved ID Cards',   value: savedIDs.length,         icon: <Archive size={20}/>,         color: '#8b5cf6', bg: '#8b5cf615', section: 'idrecords' as ActiveSection, trend: savedIDs.length + ' total' },
+    { label: 'Database Records', value: totalEmployees.toLocaleString(), icon: <FileSpreadsheet size={20}/>, color: '#10b981', bg: '#10b98115', section: 'database' as ActiveSection, trend: totalEmployees > 0 ? totalEmployees.toLocaleString() + ' synced' : 'Not synced' },
+    { label: 'Saved ID Cards',   value: savedIDs.length,                  icon: <Archive size={20}/>,         color: '#8b5cf6', bg: '#8b5cf615', section: 'idrecords' as ActiveSection, trend: savedIDs.length + ' total' },
   ];
 
   const quickActions = [
@@ -111,8 +113,8 @@ export default function HomePage({ savedIDs, employeeDatabase, onNavigate }: Pro
           </div>
           <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
             {[
-              { label: 'Database Records', value: employeeDatabase.length, icon: <FileSpreadsheet size={16}/>, color: '#10b981', desc: 'Employee data loaded' },
-              { label: 'ID Cards Saved',   value: savedIDs.length,         icon: <Archive size={16}/>,         color: '#8b5cf6', desc: 'Ready to print' },
+              { label: 'Database Records', value: totalEmployees.toLocaleString(), icon: <FileSpreadsheet size={16}/>, color: '#10b981', desc: totalEmployees > 0 ? 'Locally synced employees' : 'Sync in Load Database' },
+              { label: 'ID Cards Saved',   value: savedIDs.length,                  icon: <Archive size={16}/>,         color: '#8b5cf6', desc: 'Ready to print' },
               { label: 'Completion Rate',  value: `${savedIDs.length ? Math.round((savedIDs.filter((s: any) => s.front && s.back).length / savedIDs.length) * 100) : 0}%`, icon: <TrendingUp size={16}/>, color: '#f59e0b', desc: 'Front & back designed' },
             ].map((s, i) => (
               <div key={i} style={{ display: 'flex', alignItems: 'center', gap: '14px', padding: '12px', background: '#f8fafc', borderRadius: '12px' }}>

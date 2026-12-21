@@ -77,6 +77,7 @@ export default function App() {
   }, [authUser, resetInactivityTimer, clearTimers]);
 
   const [employeeDatabase, setEmployeeDatabase] = useState<Employee[]>([]);
+  const [employeeCount, setEmployeeCount] = useState<number>(0);
   const [isLoading, setIsLoading] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activeSection, setActiveSection] = useState<ActiveSection>('home');
@@ -92,9 +93,21 @@ export default function App() {
     return () => window.removeEventListener('resize', handler);
   }, []);
 
+  const refreshEmployeeCount = useCallback(() => {
+    fetch(`${API_URL}/employees/status`)
+      .then(r => r.ok ? r.json() : null)
+      .then(status => {
+        if (status && typeof status.totalCount === 'number') {
+          setEmployeeCount(status.totalCount);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     fetch(`${API_URL}/saved-ids`).then(r => r.ok ? r.json() : []).then(setSavedIDs).catch(() => {});
-  }, [activeSection]);
+    refreshEmployeeCount();
+  }, [activeSection, refreshEmployeeCount]);
 
   useEffect(() => {
     const loadData = async () => {
@@ -122,7 +135,7 @@ export default function App() {
 
   const allNavItems: { id: ActiveSection; label: string; icon: React.ReactNode; color: string; badge?: number | null }[] = [
     { id: 'home',        label: 'Home',          icon: <Home size={16}/>,            color: '#667eea' },
-    { id: 'database',    label: 'Load Database', icon: <FileSpreadsheet size={16}/>, color: '#f59e0b', badge: employeeDatabase.length || null },
+    { id: 'database',    label: 'Load Database', icon: <FileSpreadsheet size={16}/>, color: '#f59e0b', badge: employeeCount || null },
     { id: 'idbuilder',   label: 'ID Builder',    icon: <Wand2 size={16}/>,           color: '#ec4899' },
     { id: 'idrecords',   label: 'Saved IDs',     icon: <Archive size={16}/>,         color: '#8b5cf6', badge: savedIDs.length || null },
     { id: 'idrequests',  label: 'ID Requests',   icon: <ClipboardList size={16}/>,   color: '#6366f1' },
@@ -308,8 +321,8 @@ export default function App() {
 
         {/* Content */}
         <div style={{ flex: 1, overflowY: 'auto', padding: activeSection === 'idbuilder' ? '0' : isMobile ? '16px 12px 80px' : '24px' }}>
-          {activeSection === 'home' && <HomePage savedIDs={savedIDs} employeeDatabase={employeeDatabase} onNavigate={setActiveSection} />}
-          {activeSection === 'database' && <LoadDatabase employeeDatabase={employeeDatabase} setEmployeeDatabase={setEmployeeDatabase} />}
+          {activeSection === 'home' && <HomePage savedIDs={savedIDs} employeeDatabase={employeeDatabase} employeeCount={employeeCount} onNavigate={setActiveSection} />}
+          {activeSection === 'database' && <LoadDatabase employeeDatabase={employeeDatabase} setEmployeeDatabase={setEmployeeDatabase} onEmployeeCountChange={setEmployeeCount} />}
           {activeSection === 'idbuilder' && <IDBuilder editingID={editingID} onEditSaved={_id => { setEditingID(null); }} pendingTemplate={pendingTemplate} onTemplatLoaded={() => setPendingTemplate(null)} onBack={() => setActiveSection('home')} />}
           {activeSection === 'templates' && <TemplateManager onBack={() => setActiveSection('home')} />}
           {activeSection === 'accounts' && <AccountManager currentUser={authUser} />}

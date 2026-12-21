@@ -19,14 +19,12 @@ services:
       - HRIS_PASSWORD=${HRIS_PASSWORD}
       - ABAS_URL=${ABAS_URL}
       - ABAS_API_KEY=${ABAS_API_KEY}
-      - MINIO_ENDPOINT=${MINIO_ENDPOINT:-minio-api.abas.ph}
-      - MINIO_PORT=${MINIO_PORT:-443}
-      - MINIO_USE_SSL=${MINIO_USE_SSL:-true}
-      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY}
-      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY}
-      - MINIO_REGION=${MINIO_REGION:-abas-ph}
-      - MINIO_PUBLIC_URL=${MINIO_PUBLIC_URL:-https://minio-api.abas.ph}
-      - MINIO_BUCKET=${MINIO_BUCKET:-company-id}
+      - GOOGLE_DRIVE_STORAGE_USER=${GOOGLE_DRIVE_STORAGE_USER:-it@avegabros.org}
+      - GOOGLE_DRIVE_ROOT_FOLDER=${GOOGLE_DRIVE_ROOT_FOLDER:-ABAS}
+      - GOOGLE_DRIVE_APP_FOLDER=${GOOGLE_DRIVE_APP_FOLDER:-avpass}
+      - GOOGLE_DRIVE_CREDENTIALS_PATH=${GOOGLE_DRIVE_CREDENTIALS_PATH:-backend/config/google-service-account.json}
+      - GOOGLE_DRIVE_CREDENTIALS_JSON=${GOOGLE_DRIVE_CREDENTIALS_JSON}
+      - COMPANY_LOGO_URL=${COMPANY_LOGO_URL:-https://abas.avegabros.org/assets/images/logo.png}
     volumes:
       - backend-data:/app/backend/data
     restart: unless-stopped

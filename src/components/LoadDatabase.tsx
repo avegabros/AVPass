@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Users, Search, Loader2, AlertCircle, RefreshCw, Phone, UserCheck } from 'lucide-react';
+import { Users, Search, Loader2, AlertCircle, RefreshCw, Phone, UserCheck, CloudDownload, CheckCircle2 } from 'lucide-react';
 import { API_URL } from '../types';
 
 export interface ApiEmployee {
@@ -21,6 +21,7 @@ export interface ApiEmployee {
 interface LoadDatabaseProps {
   employeeDatabase?: any;
   setEmployeeDatabase?: any;
+  onEmployeeCountChange?: (count: number) => void;
 }
 
 const LIMIT = 100;
@@ -50,14 +51,19 @@ const formatFullName = (emp: any) => {
   return [first.toUpperCase(), mi, last.toUpperCase(), suffix.toUpperCase()].filter(Boolean).join(' ');
 };
 
-export default function LoadDatabase({ setEmployeeDatabase }: LoadDatabaseProps) {
+export default function LoadDatabase({ setEmployeeDatabase, onEmployeeCountChange }: LoadDatabaseProps) {
   const [employees, setEmployees]         = useState<ApiEmployee[]>([]);
   const [isLoading, setIsLoading]         = useState(true);
+  const [isSyncing, setIsSyncing]         = useState(false);
   const [error, setError]                 = useState("");
+  const [syncNotice, setSyncNotice]       = useState<string | null>(null);
   const [searchQuery, setSearchQuery]     = useState("");
   const [companyFilter, setCompanyFilter] = useState("");
   const [page, setPage]                   = useState(0);
   const [totalCount, setTotalCount]       = useState(0);
+  const [localTotal, setLocalTotal]       = useState(0);
+  const [lastSyncedAt, setLastSyncedAt]   = useState<string | null>(null);
+  const [isSynced, setIsSynced]           = useState(true);
 
   const fetchEmployees = useCallback(async (query: string, company: string, pg: number) => {
     setIsLoading(true);
@@ -70,16 +76,50 @@ export default function LoadDatabase({ setEmployeeDatabase }: LoadDatabaseProps)
       if (!res.ok) throw new Error(`Server responded with ${res.status}`);
       const data = await res.json();
       const rawList: ApiEmployee[] = Array.isArray(data) ? data : (data.data ?? []);
+      const filteredTotal = data.total ?? data.count ?? rawList.length;
+      const storedTotal = data.localTotal ?? filteredTotal;
       setEmployees(rawList);
-      setTotalCount(data.total ?? data.count ?? rawList.length);
+      setTotalCount(filteredTotal);
+      setLocalTotal(storedTotal);
+      setLastSyncedAt(data.lastSyncedAt ?? null);
+      setIsSynced(data.isSynced !== false);
       if (setEmployeeDatabase) setEmployeeDatabase(rawList);
+      if (onEmployeeCountChange) onEmployeeCountChange(storedTotal);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
       setEmployees([]);
     } finally {
       setIsLoading(false);
     }
-  }, [setEmployeeDatabase]);
+  }, [setEmployeeDatabase, onEmployeeCountChange]);
+
+  const handleSync = useCallback(async () => {
+    if (isSyncing) return;
+    setIsSyncing(true);
+    setError("");
+    setSyncNotice(null);
+    try {
+      const res = await fetch(`${API_URL}/employees/sync`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Sync failed (${res.status})`);
+      const syncedCount = data.totalCount ?? data.count ?? 0;
+      setLastSyncedAt(data.lastSyncedAt ?? new Date().toISOString());
+      setIsSynced(true);
+      setLocalTotal(syncedCount);
+      if (onEmployeeCountChange) onEmployeeCountChange(syncedCount);
+      setSyncNotice(
+        data.partial
+          ? `Synced ${syncedCount.toLocaleString()} employees locally (partial — HRIS pagination stopped early).`
+          : `Synced ${syncedCount.toLocaleString()} employees locally from HRIS.`
+      );
+      setPage(0);
+      await fetchEmployees(searchQuery, companyFilter, 0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [isSyncing, onEmployeeCountChange, fetchEmployees, searchQuery, companyFilter]);
 
   useEffect(() => {
     const t = setTimeout(() => fetchEmployees(searchQuery, companyFilter, page), 400);
@@ -96,7 +136,9 @@ export default function LoadDatabase({ setEmployeeDatabase }: LoadDatabaseProps)
         <div>
           <h2 style={{ margin: 0, fontSize: "20px", fontWeight: 800, color: "#0f172a" }}>Employee Directory</h2>
           <p style={{ margin: "2px 0 0", fontSize: "13px", color: "#94a3b8" }}>
-            Live data from HRIS API{totalCount > 0 && ` · ${totalCount.toLocaleString()} employees`}
+            {isSynced
+              ? `Local cache · ${localTotal.toLocaleString()} employees${totalCount !== localTotal ? ` (${totalCount.toLocaleString()} matching)` : ""}${lastSyncedAt ? ` · Last synced ${new Date(lastSyncedAt).toLocaleString()}` : ""}`
+              : "Not synced yet — click Sync from HRIS to store employees locally"}
           </p>
         </div>
         <div style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
@@ -112,12 +154,27 @@ export default function LoadDatabase({ setEmployeeDatabase }: LoadDatabaseProps)
               onChange={e => { setCompanyFilter(e.target.value); setPage(0); }}
               style={{ paddingLeft: "32px", paddingRight: "12px", paddingTop: "8px", paddingBottom: "8px", border: "1px solid #e2e8f0", borderRadius: "10px", fontSize: "13px", outline: "none", width: "200px", color: "#0f172a", background: "#fff" }} />
           </div>
-          <button onClick={() => fetchEmployees(searchQuery, companyFilter, page)}
-            style={{ display: "flex", alignItems: "center", gap: "6px", padding: "8px 14px", border: "1px solid #e2e8f0", borderRadius: "10px", background: "#fff", fontSize: "13px", fontWeight: 600, color: "#475569", cursor: "pointer" }}>
-            <RefreshCw size={14} style={isLoading ? { animation: "spin 1s linear infinite" } : undefined} /> Refresh
+          <button onClick={handleSync} disabled={isSyncing}
+            style={{ display: "flex", alignItems: "center", gap: "6px", padding: "8px 14px", border: "none", borderRadius: "10px", background: "linear-gradient(135deg,#667eea,#764ba2)", fontSize: "13px", fontWeight: 700, color: "#fff", cursor: isSyncing ? "default" : "pointer", opacity: isSyncing ? 0.75 : 1, boxShadow: "0 2px 8px rgba(102,126,234,0.3)" }}>
+            <CloudDownload size={14} style={isSyncing ? { animation: "pulse 1s ease-in-out infinite" } : undefined} />
+            {isSyncing ? "Syncing..." : "Sync from HRIS"}
+          </button>
+          <button onClick={() => fetchEmployees(searchQuery, companyFilter, page)} disabled={isLoading || isSyncing}
+            style={{ display: "flex", alignItems: "center", gap: "6px", padding: "8px 14px", border: "1px solid #e2e8f0", borderRadius: "10px", background: "#fff", fontSize: "13px", fontWeight: 600, color: "#475569", cursor: isLoading || isSyncing ? "default" : "pointer" }}>
+            <RefreshCw size={14} style={isLoading ? { animation: "spin 1s linear infinite" } : undefined} /> Reload
           </button>
         </div>
       </div>
+
+      {syncNotice && (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "12px 16px", background: "#ecfdf5", border: "1px solid #a7f3d0", borderRadius: "12px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", fontWeight: 600, color: "#059669" }}>
+            <CheckCircle2 size={16} />
+            <span>{syncNotice}</span>
+          </div>
+          <button onClick={() => setSyncNotice(null)} style={{ border: "none", background: "transparent", color: "#059669", cursor: "pointer", fontSize: "12px", fontWeight: 700 }}>Dismiss</button>
+        </div>
+      )}
 
       {error && (
         <div style={{ display: "flex", alignItems: "flex-start", gap: "10px", padding: "14px 16px", background: "#fef2f2", border: "1px solid #fecaca", borderRadius: "12px" }}>
@@ -133,7 +190,19 @@ export default function LoadDatabase({ setEmployeeDatabase }: LoadDatabaseProps)
         {isLoading && employees.length === 0 ? (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "260px", gap: "12px", color: "#94a3b8" }}>
             <Loader2 size={28} style={{ animation: "spin 1s linear infinite", color: "#667eea" }} />
-            <span style={{ fontSize: "13px" }}>Fetching from HRIS API...</span>
+            <span style={{ fontSize: "13px" }}>Loading local employee directory...</span>
+          </div>
+        ) : !isSynced && localTotal === 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "280px", gap: "10px", color: "#64748b", padding: "24px", textAlign: "center" }}>
+            <CloudDownload size={38} color="#667eea" />
+            <span style={{ fontSize: "15px", fontWeight: 700, color: "#0f172a" }}>No local employee directory cached yet</span>
+            <span style={{ fontSize: "12px", color: "#94a3b8", maxWidth: "420px" }}>
+              Sync once from HRIS to store employees locally. After that, searches load instantly and you only need to sync when new employees are hired or records are updated.
+            </span>
+            <button onClick={handleSync} disabled={isSyncing}
+              style={{ marginTop: "6px", display: "flex", alignItems: "center", gap: "6px", padding: "9px 18px", border: "none", borderRadius: "10px", background: "linear-gradient(135deg,#667eea,#764ba2)", fontSize: "13px", fontWeight: 700, color: "#fff", cursor: isSyncing ? "default" : "pointer", opacity: isSyncing ? 0.75 : 1 }}>
+              <CloudDownload size={14} /> {isSyncing ? "Syncing from HRIS..." : "Sync from HRIS Now"}
+            </button>
           </div>
         ) : employees.length === 0 ? (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "260px", gap: "8px", color: "#94a3b8" }}>

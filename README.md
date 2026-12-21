@@ -130,14 +130,10 @@ AVPass is deployed using **Portainer** by configuring a **Git Repository Stack**
    - `HRIS_PASSWORD`
    - `ABAS_URL`
    - `ABAS_API_KEY`
-   - `MINIO_ENDPOINT`
-   - `MINIO_PORT`
-   - `MINIO_USE_SSL`
-   - `MINIO_ACCESS_KEY`
-   - `MINIO_SECRET_KEY`
-   - `MINIO_REGION`
-   - `MINIO_PUBLIC_URL`
-   - `MINIO_BUCKET`
+   - `GOOGLE_DRIVE_STORAGE_USER` (defaults to `it@avegabros.org`)
+   - `GOOGLE_DRIVE_ROOT_FOLDER` (defaults to `ABAS`)
+   - `GOOGLE_DRIVE_APP_FOLDER` (defaults to `avpass`)
+   - `GOOGLE_DRIVE_CREDENTIALS_JSON` (raw or base64-encoded service account JSON, or mount `GOOGLE_DRIVE_CREDENTIALS_PATH`)
 
 4. **Deploy the Stack:**
    - Click **Deploy the stack**. Portainer will clone the repository, build both backend and frontend images, map the persistent volume, and expose the services.

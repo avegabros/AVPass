@@ -9,131 +9,27 @@ import multer from 'multer';
 import axios from 'axios';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import * as Minio from 'minio';
+import {
+  isGoogleDriveConfigured,
+  getDriveConfigSummary,
+  ensureAvpassRootFolder,
+  uploadBufferToDrive,
+  uploadBase64ToDrive,
+  getDriveFileMetadata,
+  getDriveFileStream,
+  findFileInAvpassPath,
+} from './googleDrive.js';
 
 // Recreate __dirname for ES Modules
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Initialize MinIO client
-let minioClient = null;
-if (process.env.MINIO_ENDPOINT) {
-  minioClient = new Minio.Client({
-    endPoint: process.env.MINIO_ENDPOINT,
-    port: parseInt(process.env.MINIO_PORT || '443', 10),
-    useSSL: process.env.MINIO_USE_SSL === 'true',
-    accessKey: process.env.MINIO_ACCESS_KEY || '',
-    secretKey: process.env.MINIO_SECRET_KEY || '',
-    region: process.env.MINIO_REGION || 'abas-ph'
-  });
-  console.log('[MinIO] Client initialized for:', process.env.MINIO_ENDPOINT);
+// Initialize Google Drive storage summary
+const driveSummary = getDriveConfigSummary();
+if (driveSummary.configured) {
+  console.log(`[GDrive] Configured (root=${driveSummary.rootFolderName}, app=${driveSummary.appFolderName}, user=${driveSummary.storageUser})`);
 } else {
-  console.log('[MinIO] Client NOT initialized (MINIO_ENDPOINT missing)');
-}
-
-async function uploadBase64ToMinio(base64Str, filename) {
-  if (!minioClient || !base64Str) return base64Str;
-  try {
-    const matches = base64Str.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-    if (!matches || matches.length !== 3) {
-      return base64Str;
-    }
-    const contentType = matches[1];
-    const buffer = Buffer.from(matches[2], 'base64');
-    const bucketName = process.env.MINIO_BUCKET || 'company-id';
-    const year = new Date().getFullYear();
-    const objectName = `ids/${year}/${filename}`;
-    
-    const exists = await minioClient.bucketExists(bucketName).catch(() => false);
-    if (!exists) {
-      await minioClient.makeBucket(bucketName, process.env.MINIO_REGION || 'abas-ph');
-      console.log(`[MinIO] Created bucket: ${bucketName}`);
-    }
-
-    try {
-      const policy = JSON.stringify({
-        Version: '2012-10-17',
-        Statement: [
-          {
-            Effect: 'Allow',
-            Principal: { AWS: ['*'] },
-            Action: ['s3:GetObject'],
-            Resource: [`arn:aws:s3:::${bucketName}/*`]
-          }
-        ]
-      });
-      await minioClient.setBucketPolicy(bucketName, policy);
-    } catch (policyErr) {
-      console.log('[MinIO] Note: Could not set bucket policy:', policyErr.message);
-    }
-
-    await minioClient.putObject(bucketName, objectName, buffer, buffer.length, {
-      'Content-Type': contentType
-    });
-    
-    const publicUrl = `${process.env.MINIO_PUBLIC_URL || `https://${process.env.MINIO_ENDPOINT}`}/${bucketName}/${objectName}`;
-    console.log(`[MinIO] Uploaded ${objectName} successfully: ${publicUrl}`);
-    return publicUrl;
-  } catch (err) {
-    console.error('[MinIO] Upload failed:', err.message);
-    return base64Str;
-  }
-}
-
-async function uploadBufferToMinio(buffer, objectName, contentType) {
-  if (!minioClient) return null;
-  const bucketName = process.env.MINIO_BUCKET || 'company-id';
-  try {
-    const exists = await minioClient.bucketExists(bucketName).catch(() => false);
-    if (!exists) {
-      await minioClient.makeBucket(bucketName, process.env.MINIO_REGION || 'abas-ph');
-      console.log(`[MinIO] Created bucket: ${bucketName}`);
-    }
-
-    try {
-      const policy = JSON.stringify({
-        Version: '2012-10-17',
-        Statement: [
-          {
-            Effect: 'Allow',
-            Principal: { AWS: ['*'] },
-            Action: ['s3:GetObject'],
-            Resource: [`arn:aws:s3:::${bucketName}/*`]
-          }
-        ]
-      });
-      await minioClient.setBucketPolicy(bucketName, policy);
-    } catch (policyErr) {
-      console.log('[MinIO] Note: Could not set bucket policy:', policyErr.message);
-    }
-
-    await minioClient.putObject(bucketName, objectName, buffer, buffer.length, {
-      'Content-Type': contentType
-    });
-
-    const publicUrl = `${process.env.MINIO_PUBLIC_URL || `https://${process.env.MINIO_ENDPOINT}`}/${bucketName}/${objectName}`;
-    console.log(`[MinIO] Uploaded to abas/${objectName} successfully: ${publicUrl}`);
-    return publicUrl;
-  } catch (err) {
-    console.error('[MinIO] Upload to bucket abas failed:', err.message);
-    throw err;
-  }
-}
-
-async function uploadBase64ToAbasMinio(base64Str, objectName, contentType) {
-  if (!minioClient || !base64Str) return base64Str;
-  try {
-    const matches = base64Str.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-    if (!matches || matches.length !== 3) {
-      return base64Str;
-    }
-    const actualContentType = contentType || matches[1];
-    const buffer = Buffer.from(matches[2], 'base64');
-    return await uploadBufferToMinio(buffer, objectName, actualContentType);
-  } catch (err) {
-    console.error('[MinIO] Base64 upload to abas failed:', err.message);
-    return base64Str;
-  }
+  console.log('[GDrive] Client NOT initialized (credentials missing — set GOOGLE_DRIVE_CREDENTIALS_JSON or backend/config/google-service-account.json)');
 }
 
 const app = express();
@@ -142,6 +38,7 @@ const PORT = process.env.PORT || 3000;
 const DATA_PATH = path.join(__dirname, 'data');
 const IMAGES_PATH = path.join(__dirname, 'data', 'images');
 const DB_FILE = path.join(DATA_PATH, 'database.json');
+const EMPLOYEES_FILE = path.join(DATA_PATH, 'employees.json');
 const RECORDS_FILE = path.join(DATA_PATH, 'records.json');
 const TEMPLATES_FILE = path.join(DATA_PATH, 'templates.json');
 const USERS_FILE = path.join(DATA_PATH, 'users.json');
@@ -170,16 +67,60 @@ function setCachedEmpCode(hash, empCode) {
   hashCache.set(hash, { empCode, cachedAt: Date.now() });
 }
 
-// ── Full employee list cache (refreshed every 30 mins) ──
-// Avoids paginating HRIS on every verify request — HRIS crashes on page > 0
-let employeeListCache = [];
-let employeeCacheBuiltAt = 0;
-const EMPLOYEE_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+// ── Local employee store (manual sync only — no auto-refresh) ──
+function loadLocalEmployeeStore() {
+  if (fs.existsSync(EMPLOYEES_FILE)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(EMPLOYEES_FILE, 'utf8'));
+      if (Array.isArray(parsed)) {
+        return { lastSyncedAt: null, totalCount: parsed.length, apiCount: parsed.length, partial: false, employees: parsed };
+      }
+      if (parsed && Array.isArray(parsed.employees)) {
+        return {
+          lastSyncedAt: parsed.lastSyncedAt || null,
+          totalCount: parsed.totalCount ?? parsed.employees.length,
+          apiCount: parsed.apiCount ?? parsed.employees.length,
+          partial: Boolean(parsed.partial),
+          employees: parsed.employees,
+        };
+      }
+    } catch (err) {
+      console.error('[EMP-STORE] Failed to read employees.json:', err.message);
+    }
+  }
+  return { lastSyncedAt: null, totalCount: 0, apiCount: 0, partial: false, employees: [] };
+}
 
-async function refreshEmployeeCache() {
-  try {
+let localEmployeeStore = loadLocalEmployeeStore();
+let syncInProgress = null;
+
+function saveLocalEmployeeStore(employees, meta = {}) {
+  if (!fs.existsSync(DATA_PATH)) fs.mkdirSync(DATA_PATH, { recursive: true });
+  const payload = {
+    lastSyncedAt: meta.lastSyncedAt || new Date().toISOString(),
+    totalCount: employees.length,
+    apiCount: meta.apiCount ?? employees.length,
+    partial: Boolean(meta.partial),
+    employees,
+  };
+  fs.writeFileSync(EMPLOYEES_FILE, JSON.stringify(payload, null, 2));
+  localEmployeeStore = payload;
+  return payload;
+}
+
+async function syncEmployeesFromHris() {
+  if (syncInProgress) return syncInProgress;
+  syncInProgress = (async () => {
+    if (!process.env.HRIS_API_KEY) {
+      throw new Error('HRIS_API_KEY is not configured');
+    }
     const all = [];
+    const seen = new Set();
     let page = 0;
+    let apiCount = null;
+    let partial = false;
+    let lastPageError = null;
+
     while (true) {
       const url = new URL('https://api.avegabros.org/website/id-employees');
       url.searchParams.append('key', process.env.HRIS_API_KEY);
@@ -188,39 +129,63 @@ async function refreshEmployeeCache() {
       url.searchParams.append('page', String(page));
       url.searchParams.append('order', 'asc');
       url.searchParams.append('sort', 'id');
+
       try {
-        const r = await axios.get(url.toString(), { timeout: 15000 });
+        const r = await axios.get(url.toString(), { timeout: 20000 });
+        if (apiCount === null && r.data && typeof r.data === 'object' && !Array.isArray(r.data)) {
+          apiCount = r.data.count ?? r.data.total ?? null;
+        }
         const list = Array.isArray(r.data) ? r.data : (r.data?.data ?? []);
         if (list.length === 0) break;
-        all.push(...list);
-        console.log(`[EMP-CACHE] page=${page} +${list.length} total=${all.length}`);
+
+        for (const emp of list) {
+          const dedupeKey = String(emp.employee_id || emp.id || all.length);
+          if (!seen.has(dedupeKey)) {
+            seen.add(dedupeKey);
+            all.push(emp);
+          }
+        }
+
+        console.log(`[EMP-SYNC] page=${page} +${list.length} total=${all.length}`);
         if (list.length < 500) break;
         page++;
       } catch (pageErr) {
-        console.log(`[EMP-CACHE] page=${page} failed: ${pageErr.message} — stopping`);
+        lastPageError = pageErr;
+        console.log(`[EMP-SYNC] page=${page} failed: ${pageErr.message} — stopping`);
+        if (page === 0) {
+          throw new Error(`HRIS sync failed: ${pageErr.message}`);
+        }
+        partial = true;
         break;
       }
     }
-    if (all.length > 0) {
-      employeeListCache = all;
-      employeeCacheBuiltAt = Date.now();
-      console.log(`[EMP-CACHE] built with ${all.length} employees`);
+
+    if (all.length === 0) {
+      throw new Error(lastPageError ? `HRIS sync failed: ${lastPageError.message}` : 'HRIS returned 0 employees');
     }
-  } catch (err) {
-    console.error('[EMP-CACHE] refresh failed:', err.message);
+
+    hashCache.clear();
+    const saved = saveLocalEmployeeStore(all, { apiCount: apiCount ?? all.length, partial });
+    console.log(`[EMP-SYNC] saved ${saved.totalCount} employees locally (partial=${saved.partial})`);
+    return saved;
+  })();
+
+  try {
+    return await syncInProgress;
+  } finally {
+    syncInProgress = null;
   }
 }
 
-async function getEmployeeList() {
-  if (employeeListCache.length === 0 || Date.now() - employeeCacheBuiltAt > EMPLOYEE_CACHE_TTL) {
-    await refreshEmployeeCache();
-  }
-  return employeeListCache;
+function getEmployeeList() {
+  return localEmployeeStore.employees || [];
 }
 
-// Refresh cache on startup + every 30 minutes
-setTimeout(refreshEmployeeCache, 3000); // 3s after boot
-setInterval(refreshEmployeeCache, EMPLOYEE_CACHE_TTL);
+function findLocalEmployeeByCode(empCode) {
+  if (!empCode) return null;
+  const target = String(empCode).trim().toLowerCase();
+  return getEmployeeList().find(e => String(e.employee_id || '').trim().toLowerCase() === target) || null;
+}
 
 [DATA_PATH, IMAGES_PATH].forEach(dir => {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -253,32 +218,27 @@ app.get(/^\/images\/(.*)/, async (req, res) => {
   // Ensure local subdirectory exists
   fs.mkdirSync(path.dirname(localPath), { recursive: true });
 
-  // 1.5. Try fetching from MinIO first
-  if (minioClient) {
-    const bucketName = process.env.MINIO_BUCKET || 'company-id';
-    
-    // Check direct key first, then fall back to possible legacy prefixes if it's just a filename
+  // 1.5. Try fetching from Google Drive (/ABAS/avpass) first
+  if (isGoogleDriveConfigured()) {
     const isFlatFile = !relativePath.includes('/');
     const keysToCheck = isFlatFile ? [
       relativePath,
-      `hr/avatar/${relativePath}`,
-      `hr/employee_pictures/${relativePath}`,
-      `users/signatures/${relativePath}`,
-      `hr/signatures/${relativePath}`,
-      `hr/signature/${relativePath}`,
-      `signatures/${relativePath}`,
-      `signature/${relativePath}`,
-      `users/signature/${relativePath}`
+      `uploads/${relativePath}`,
+      `raw/${relativePath}`,
     ] : [relativePath];
 
-    let foundInMinio = false;
-    for (const objectKey of keysToCheck) {
+    let foundInDrive = false;
+    for (const driveKey of keysToCheck) {
       try {
-        console.log(`[PROXY] Checking MinIO: ${bucketName}/${objectKey}`);
-        const stream = await minioClient.getObject(bucketName, objectKey);
+        const fileMeta = await findFileInAvpassPath(driveKey);
+        if (!fileMeta?.id) continue;
+
+        const stream = await getDriveFileStream(fileMeta.id);
+        if (!stream) continue;
+
         const ext = path.extname(relativePath).toLowerCase();
-        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
-        if (mime[ext]) res.setHeader('Content-Type', mime[ext]);
+        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
+        res.setHeader('Content-Type', fileMeta.mimeType || mime[ext] || 'application/octet-stream');
 
         const writer = fs.createWriteStream(localPath);
         stream.pipe(writer);
@@ -286,14 +246,14 @@ app.get(/^\/images\/(.*)/, async (req, res) => {
           writer.on('finish', resolve);
           writer.on('error', reject);
         });
-        console.log(`[PROXY] Cached from MinIO: ${relativePath} (via key ${objectKey})`);
-        foundInMinio = true;
+        console.log(`[PROXY] Cached from Google Drive: ${relativePath} (via ${driveKey})`);
+        foundInDrive = true;
         break;
-      } catch (minioErr) {
-        console.log(`[PROXY] MinIO check failed for ${objectKey}: ${minioErr.message}`);
+      } catch (driveErr) {
+        console.log(`[PROXY] GDrive check failed for ${driveKey}: ${driveErr.message}`);
       }
     }
-    if (foundInMinio) {
+    if (foundInDrive) {
       return res.sendFile(localPath);
     }
   }
@@ -366,8 +326,71 @@ app.use((req, res, next) => {
   next();
 });
 
+// ── Google Drive Storage Proxy & Folder Initialization ──
+app.get('/api/drive/status', async (req, res) => {
+  const summary = getDriveConfigSummary();
+  if (req.query.verify === 'true' && summary.configured) {
+    try {
+      const folders = await ensureAvpassRootFolder();
+      return res.json({ ...getDriveConfigSummary(), connected: true, folders });
+    } catch (err) {
+      return res.status(502).json({ ...getDriveConfigSummary(), connected: false, error: err.message });
+    }
+  }
+  res.json(summary);
+});
+
+app.post('/api/drive/init', async (req, res) => {
+  if (!isGoogleDriveConfigured()) {
+    return res.status(400).json({
+      error: 'Google Drive credentials are not configured. Set GOOGLE_DRIVE_CREDENTIALS_JSON or place backend/config/google-service-account.json.',
+    });
+  }
+  try {
+    const folders = await ensureAvpassRootFolder();
+    res.json({ success: true, ...folders });
+  } catch (err) {
+    console.error('[GDrive] Folder initialization failed:', err.message);
+    res.status(502).json({ error: err.message || 'Failed to initialize Google Drive folders' });
+  }
+});
+
+app.get(['/api/drive/files/:fileId', '/api/drive/files/:fileId/:filename'], async (req, res) => {
+  const { fileId } = req.params;
+  if (!fileId) return res.status(400).send('Missing file ID');
+  if (!isGoogleDriveConfigured()) return res.status(503).send('Google Drive not configured');
+
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  try {
+    const meta = await getDriveFileMetadata(fileId);
+    if (!meta || meta.trashed) {
+      return res.status(404).send('File not found in Google Drive');
+    }
+    const stream = await getDriveFileStream(fileId);
+    if (!stream) {
+      return res.status(404).send('File stream unavailable');
+    }
+
+    const fileName = req.params.filename || meta.name || 'file';
+    res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${String(fileName).replace(/"/g, '')}"`);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (meta.size) res.setHeader('Content-Length', meta.size);
+
+    stream.on('error', (err) => {
+      console.error(`[GDrive] Stream error for ${fileId}:`, err.message);
+      if (!res.headersSent) res.status(500).send('Google Drive stream error');
+    });
+    stream.pipe(res);
+  } catch (err) {
+    const status = err?.code === 404 || err?.response?.status === 404 ? 404 : 502;
+    console.error(`[GDrive] Proxy error for ${fileId}:`, err.message);
+    if (!res.headersSent) res.status(status).send(status === 404 ? 'File not found' : 'Failed to fetch file from Google Drive');
+  }
+});
+
 // Image Upload
-app.post('/api/upload', upload.single('file'), (req, res) => {
+app.post('/api/upload', upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file received' });
   const employeeName = (req.body.employeeName || 'unknown')
     .toLowerCase()
@@ -381,8 +404,47 @@ app.post('/api/upload', upload.single('file'), (req, res) => {
   const newPath = path.join(IMAGES_PATH, newFilename);
   fs.renameSync(req.file.path, newPath);
   console.log(`[IMAGE SAVED] ${newFilename}`);
+
+  if (isGoogleDriveConfigured()) {
+    try {
+      const buffer = fs.readFileSync(newPath);
+      const uploaded = await uploadBufferToDrive(buffer, ['uploads'], newFilename, req.file.mimetype || 'image/png');
+      if (uploaded?.proxyUrl) {
+        return res.json({ url: uploaded.proxyUrl, localUrl: `/images/${newFilename}`, fileId: uploaded.fileId });
+      }
+    } catch (driveErr) {
+      console.error('[IMAGE UPLOAD] Google Drive upload failed, using local fallback:', driveErr.message);
+    }
+  }
+
   res.json({ url: `/images/${newFilename}` });
 });
+
+async function saveRequestAsset(file, folderSegments, fileName, fallbackExt) {
+  const ext = path.extname(file.originalname).toLowerCase() || fallbackExt;
+  const fullFileName = `${fileName}${ext}`;
+  const contentType = file.mimetype || (ext === '.pdf' ? 'application/pdf' : 'image/png');
+  const buffer = fs.readFileSync(file.path);
+
+  if (isGoogleDriveConfigured()) {
+    try {
+      const uploaded = await uploadBufferToDrive(buffer, folderSegments, fullFileName, contentType);
+      fs.unlinkSync(file.path);
+      return uploaded?.proxyUrl || null;
+    } catch (err) {
+      fs.unlinkSync(file.path);
+      throw err;
+    }
+  }
+
+  // Fallback to local storage when Google Drive is not configured
+  const relDir = path.join(...folderSegments);
+  const targetDir = path.join(IMAGES_PATH, relDir);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const targetPath = path.join(targetDir, fullFileName);
+  fs.renameSync(file.path, targetPath);
+  return `/images/${folderSegments.join('/')}/${fullFileName}`;
+}
 
 app.post('/api/id-requests/upload', upload.fields([
   { name: 'picture', maxCount: 1 },
@@ -405,35 +467,18 @@ app.post('/api/id-requests/upload', upload.fields([
     };
 
     const files = req.files || {};
+    const folderSegments = ['raw', cleanedName];
 
     if (files.picture && files.picture[0]) {
-      const file = files.picture[0];
-      const ext = path.extname(file.originalname).toLowerCase() || '.png';
-      const objectName = `raw/${cleanedName}/picture${ext}`;
-      const buffer = fs.readFileSync(file.path);
-      const contentType = file.mimetype || 'image/png';
-      urls.pictureUrl = await uploadBufferToMinio(buffer, objectName, contentType);
-      fs.unlinkSync(file.path);
+      urls.pictureUrl = await saveRequestAsset(files.picture[0], folderSegments, 'picture', '.png');
     }
 
     if (files.signature && files.signature[0]) {
-      const file = files.signature[0];
-      const ext = path.extname(file.originalname).toLowerCase() || '.png';
-      const objectName = `raw/${cleanedName}/signature${ext}`;
-      const buffer = fs.readFileSync(file.path);
-      const contentType = file.mimetype || 'image/png';
-      urls.signatureUrl = await uploadBufferToMinio(buffer, objectName, contentType);
-      fs.unlinkSync(file.path);
+      urls.signatureUrl = await saveRequestAsset(files.signature[0], folderSegments, 'signature', '.png');
     }
 
     if (files.supportingDoc && files.supportingDoc[0]) {
-      const file = files.supportingDoc[0];
-      const ext = path.extname(file.originalname).toLowerCase() || '.pdf';
-      const objectName = `raw/${cleanedName}/employee-docs${ext}`;
-      const buffer = fs.readFileSync(file.path);
-      const contentType = file.mimetype || 'application/pdf';
-      urls.supportingDocUrl = await uploadBufferToMinio(buffer, objectName, contentType);
-      fs.unlinkSync(file.path);
+      urls.supportingDocUrl = await saveRequestAsset(files.supportingDoc[0], folderSegments, 'employee-docs', '.pdf');
     }
 
     res.json(urls);
@@ -450,61 +495,98 @@ function deleteImageFile(url) {
 }
 
 // ==========================================
-// NEW HRIS API INTEGRATION
+// LOCAL EMPLOYEE STORE & MANUAL HRIS SYNC
 // ==========================================
 
-app.get('/api/employees', async (req, res) => {
-  const attempt = async () => {
-      const { search, page, limit, company } = req.query;
-      
-      const url = new URL('https://api.avegabros.org/website/id-employees');
-      url.searchParams.append('key', process.env.HRIS_API_KEY);
-      url.searchParams.append('status', 'Active');
-      url.searchParams.append('order', 'asc');
-      url.searchParams.append('sort', 'id');
-      url.searchParams.append('limit', limit || '50'); // default limit — avoids ERR_BAD_RESPONSE
-      
-      if (search) url.searchParams.append('search', search);
-      if (page)   url.searchParams.append('page', page);
+app.get('/api/employees/status', (req, res) => {
+  res.json({
+    count: localEmployeeStore.employees.length,
+    totalCount: localEmployeeStore.employees.length,
+    apiCount: localEmployeeStore.apiCount ?? localEmployeeStore.employees.length,
+    lastSyncedAt: localEmployeeStore.lastSyncedAt,
+    partial: Boolean(localEmployeeStore.partial),
+    isSynced: localEmployeeStore.lastSyncedAt !== null,
+    syncing: Boolean(syncInProgress),
+  });
+});
 
-      const response = await axios.get(url.toString(), {
-          timeout: 15000,
-      });
-
-      const rawData = response.data;
-      if (rawData && typeof rawData === 'object' && !Array.isArray(rawData)) {
-        rawData.total = rawData.count;
-      }
-
-      // If company filter provided, filter client-side
-      if (company && typeof company === 'string' && company.trim()) {
-        const companyLower = company.trim().toLowerCase();
-        const list = Array.isArray(rawData) ? rawData : (rawData?.data ?? []);
-        const filtered = list.filter(e => (e.company || '').toLowerCase().includes(companyLower));
-        return Array.isArray(rawData) ? filtered : { ...rawData, data: filtered, total: filtered.length };
-      }
-
-      return rawData;
-  };
-
+app.post('/api/employees/sync', async (req, res) => {
   try {
-      const data = await attempt();
-      res.json(data);
+    const saved = await syncEmployeesFromHris();
+    res.json({
+      success: true,
+      count: saved.totalCount,
+      totalCount: saved.totalCount,
+      apiCount: saved.apiCount,
+      partial: saved.partial,
+      lastSyncedAt: saved.lastSyncedAt,
+    });
   } catch (error) {
-      // Token expired — clear and retry once
-      if (error.response?.status === 401) {
-          hrisToken = null;
-          try {
-              const data = await attempt();
-              return res.json(data);
-          } catch (retryErr) {
-              console.error("Retry failed:", retryErr.message);
-          }
-      }
-      console.error("Backend Error:", error.response ? error.response.data : (error.message || error.code));
-      console.error("Error details:", { code: error.code, url: error.config?.url });
-      res.status(500).json({ error: 'Failed to fetch from HRIS' });
+    console.error('[EMP-SYNC] Error:', error.message);
+    res.status(502).json({ error: error.message || 'Failed to sync employees from HRIS' });
   }
+});
+
+app.get('/api/employees', (req, res) => {
+  const { search = '', page = '0', limit = '50', company = '', sort = 'id', order = 'asc' } = req.query;
+  const all = getEmployeeList();
+  let filtered = all;
+
+  if (typeof search === 'string' && search.trim()) {
+    const q = search.trim().toLowerCase();
+    filtered = filtered.filter(e => {
+      const fields = [
+        e.employee_id,
+        e.full_name,
+        e.first_name,
+        e.firstname,
+        e.last_name,
+        e.lastname,
+        e.middle_name,
+        e.middlename,
+        e.position,
+        e.department,
+        e.company,
+      ];
+      return fields.some(v => v && String(v).toLowerCase().includes(q));
+    });
+  }
+
+  if (typeof company === 'string' && company.trim()) {
+    const companyLower = company.trim().toLowerCase();
+    filtered = filtered.filter(e => (e.company || '').toLowerCase().includes(companyLower));
+  }
+
+  const sortField = typeof sort === 'string' && sort ? sort : 'id';
+  const dir = String(order).toLowerCase() === 'desc' ? -1 : 1;
+  const sorted = [...filtered].sort((a, b) => {
+    const va = a?.[sortField] ?? '';
+    const vb = b?.[sortField] ?? '';
+    const na = Number(va);
+    const nb = Number(vb);
+    if (va !== '' && vb !== '' && !Number.isNaN(na) && !Number.isNaN(nb)) {
+      return (na - nb) * dir;
+    }
+    return String(va).localeCompare(String(vb)) * dir;
+  });
+
+  const total = sorted.length;
+  const isAll = String(limit).toLowerCase() === 'all';
+  const limitNum = isAll ? total : Math.max(1, parseInt(String(limit), 10) || 50);
+  const pageNum = Math.max(0, parseInt(String(page), 10) || 0);
+  const start = isAll ? 0 : pageNum * limitNum;
+  const data = isAll ? sorted : sorted.slice(start, start + limitNum);
+
+  res.json({
+    status: 1,
+    source: 'local',
+    isSynced: localEmployeeStore.lastSyncedAt !== null,
+    lastSyncedAt: localEmployeeStore.lastSyncedAt,
+    localTotal: all.length,
+    total,
+    count: total,
+    data,
+  });
 });
 // ==========================================
 
@@ -524,7 +606,11 @@ app.get('/api/verify/:token', async (req, res) => {
   const isHash = /^[0-9a-f]{63,64}$/i.test(tokenParam);
   console.log(`[VERIFY] token=${tokenParam} isHash=${isHash}`);
 
-  const ACTIVE_STATUSES = ['probationary','regular','casual','fixed term','part-time'];
+  const ACTIVE_STATUSES = ['probationary', 'regular', 'casual', 'fixed term', 'part-time', 'project-based'];
+  const BADGE_VALID = 'VALID';
+  const BADGE_VALID_LABEL = 'Active Employee';
+  const BADGE_INVALID = 'INVALID';
+  const BADGE_INVALID_LABEL = 'No Longer Employed';
 
   const buildResponse = (emp) => {
     const isActive = ACTIVE_STATUSES.includes((emp.employee_status ?? '').toString().trim().toLowerCase());
@@ -551,7 +637,7 @@ app.get('/api/verify/:token', async (req, res) => {
       formattedName = [first.toUpperCase(), mi, last.toUpperCase(), suffix.toUpperCase()].filter(Boolean).join(' ');
     }
     
-    return { found: true, empCode: emp.employee_id, name: formattedName, position: emp.position, company: emp.company || '', photo: emp.picture || null, emergencyPerson: emp.emergency_contact_person || '', emergencyNum: emp.emergency_contact_num || '', employmentStatus: emp.employee_status || '', status: isActive ? 'ACTIVE' : 'INACTIVE', isActive };
+    return { found: true, empCode: emp.employee_id, name: formattedName, position: emp.position, company: emp.company || '', photo: emp.picture || null, emergencyPerson: emp.emergency_contact_person || '', emergencyNum: emp.emergency_contact_num || '', employmentStatus: emp.employee_status || '', status: isActive ? BADGE_VALID : BADGE_INVALID, statusLabel: isActive ? BADGE_VALID_LABEL : BADGE_INVALID_LABEL, isActive };
   };
 
   const hrisSearch = async (search) => {
@@ -592,9 +678,14 @@ app.get('/api/verify/:token', async (req, res) => {
             return res.json(buildResponse(emp));
           }
         } catch (hrisErr) {
-          console.log(`[VERIFY] HRIS unreachable, using cached data: ${hrisErr.message}`);
-          return res.json({ found: true, empCode: localMatch.empCode, name: localMatch.employeeName, position: localMatch.position || '', company: localMatch.company || '', photo: null, emergencyPerson: '', emergencyNum: '', employmentStatus: '', status: 'ACTIVE', isActive: true });
+          console.log(`[VERIFY] HRIS unreachable, checking local employee store: ${hrisErr.message}`);
         }
+        const localEmp = findLocalEmployeeByCode(localMatch.empCode);
+        if (localEmp) {
+          console.log(`[VERIFY] success via local employee store: ${localEmp.employee_id}`);
+          return res.json(buildResponse(localEmp));
+        }
+        return res.json({ found: true, empCode: localMatch.empCode, name: localMatch.employeeName, position: localMatch.position || '', company: localMatch.company || '', photo: null, emergencyPerson: '', emergencyNum: '', employmentStatus: '', status: BADGE_VALID, statusLabel: BADGE_VALID_LABEL, isActive: true });
       }
     }
 
@@ -603,21 +694,30 @@ app.get('/api/verify/:token', async (req, res) => {
       const cachedEmpCode = getCachedEmpCode(tokenParam.toLowerCase());
       if (cachedEmpCode) {
         console.log(`[VERIFY] cache hit: empCode=${cachedEmpCode}`);
-        const list = await hrisSearch(cachedEmpCode);
-        const emp = list.find(e => (e.employee_id || '').toLowerCase() === cachedEmpCode.toLowerCase());
-        if (emp) {
-          console.log(`[VERIFY] success via cache: ${emp.employee_id}`);
-          return res.json(buildResponse(emp));
+        try {
+          const list = await hrisSearch(cachedEmpCode);
+          const emp = list.find(e => (e.employee_id || '').toLowerCase() === cachedEmpCode.toLowerCase());
+          if (emp) {
+            console.log(`[VERIFY] success via cache: ${emp.employee_id}`);
+            return res.json(buildResponse(emp));
+          }
+        } catch (hrisErr) {
+          console.log(`[VERIFY] HRIS unreachable on cache hit: ${hrisErr.message}`);
+        }
+        const localEmp = findLocalEmployeeByCode(cachedEmpCode);
+        if (localEmp) {
+          console.log(`[VERIFY] success via cache+local store: ${localEmp.employee_id}`);
+          return res.json(buildResponse(localEmp));
         }
       }
     }
 
-    // ── Step 3: Full employee list cache — hash match ──
+    // ── Step 3: Local employee store — hash match ──
     let emp;
 
     if (isHash) {
-      const allEmployees = await getEmployeeList();
-      console.log(`[VERIFY] scanning cache of ${allEmployees.length} employees`);
+      const allEmployees = getEmployeeList();
+      console.log(`[VERIFY] scanning local store of ${allEmployees.length} employees`);
       emp = allEmployees.find(e => hashEmpCode(e.employee_id || '') === tokenParam.toLowerCase());
       if (emp) {
         setCachedEmpCode(tokenParam.toLowerCase(), emp.employee_id);
@@ -626,13 +726,20 @@ app.get('/api/verify/:token', async (req, res) => {
           const list = await hrisSearch(emp.employee_id);
           const fresh = list.find(e => (e.employee_id || '').toLowerCase() === emp.employee_id.toLowerCase());
           if (fresh) emp = fresh;
-        } catch (e) { /* use cached version */ }
+        } catch (e) { /* use local synced version */ }
       }
     } else {
       // Legacy: direct employee_id search
-      const list = await hrisSearch(tokenParam);
-      console.log(`[VERIFY] legacy list=${list.length}`);
-      emp = list.find(e => (e.employee_id || '').toLowerCase() === tokenParam.toLowerCase()) || list[0];
+      try {
+        const list = await hrisSearch(tokenParam);
+        console.log(`[VERIFY] legacy list=${list.length}`);
+        emp = list.find(e => (e.employee_id || '').toLowerCase() === tokenParam.toLowerCase()) || list[0];
+      } catch (e) {
+        emp = findLocalEmployeeByCode(tokenParam);
+      }
+      if (!emp) {
+        emp = findLocalEmployeeByCode(tokenParam);
+      }
     }
 
     console.log(`[VERIFY] final emp=${emp?.employee_id ?? 'NOT FOUND'}`);
@@ -651,8 +758,26 @@ app.get('/api/verify/:token', async (req, res) => {
 });
 
 // ── Company Logo ──
-app.get('/api/company-logo', (req, res) => {
-  res.redirect('https://minio-api.abas.ph/company-logo/av.png');
+app.get('/api/company-logo', async (req, res) => {
+  const localLogo = path.join(IMAGES_PATH, 'company-logo', 'av.png');
+  if (fs.existsSync(localLogo)) {
+    return res.sendFile(localLogo);
+  }
+  if (isGoogleDriveConfigured()) {
+    try {
+      const driveLogo = await findFileInAvpassPath('company-logo/av.png');
+      if (driveLogo?.id) {
+        const stream = await getDriveFileStream(driveLogo.id);
+        if (stream) {
+          res.setHeader('Content-Type', driveLogo.mimeType || 'image/png');
+          return stream.pipe(res);
+        }
+      }
+    } catch (err) {
+      console.log('[LOGO] Google Drive lookup failed:', err.message);
+    }
+  }
+  res.redirect(process.env.COMPANY_LOGO_URL || 'https://abas.avegabros.org/assets/images/logo.png');
 });
 
 // ── Verification Page (served at /verify/:token) ──
@@ -687,15 +812,20 @@ app.get('/verify/:token', (req, res) => {
       display:flex;align-items:center;justify-content:center;margin:0 auto 16px;
       font-size:32px;font-weight:700;color:#94a3b8}
     .name{font-size:20px;font-weight:800;color:#0f172a;margin-bottom:4px}
+    .emp-code{font-size:12px;font-weight:700;color:#667eea;font-family:monospace;margin-bottom:6px;letter-spacing:0.5px}
     .position{font-size:13px;color:#64748b;margin-bottom:4px}
     .company{font-size:12px;color:#94a3b8;margin-bottom:24px}
-    .badge{display:inline-flex;align-items:center;gap:10px;padding:14px 28px;
-      border-radius:16px;font-size:18px;font-weight:800;letter-spacing:1px;margin-bottom:24px}
+    .badge{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:12px 26px;
+      border-radius:16px;margin-bottom:16px}
+    .badge-main{display:inline-flex;align-items:center;gap:8px;font-size:18px;font-weight:800;letter-spacing:1.2px;line-height:1.1}
+    .badge-sub{font-size:12px;font-weight:600;letter-spacing:0.3px;opacity:0.9}
     .badge.active{background:#ecfdf5;color:#059669;border:2px solid #a7f3d0}
     .badge.inactive{background:#fef2f2;color:#dc2626;border:2px solid #fecaca}
-    .badge .dot{width:12px;height:12px;border-radius:50%;flex-shrink:0}
+    .badge .dot{width:11px;height:11px;border-radius:50%;flex-shrink:0}
     .badge.active .dot{background:#10b981;box-shadow:0 0 0 3px #a7f3d055}
     .badge.inactive .dot{background:#ef4444;box-shadow:0 0 0 3px #fecaca55}
+    .status-note{font-size:12px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;
+      border-radius:10px;padding:10px 14px;margin-bottom:16px;line-height:1.4}
     .footer{font-size:11px;color:#cbd5e1;margin-top:8px}
     .loading{color:#94a3b8;font-size:14px;margin:24px 0}
     .error{background:#fef2f2;color:#dc2626;padding:16px;border-radius:12px;
@@ -708,7 +838,7 @@ app.get('/verify/:token', (req, res) => {
 <body>
   <div class="card" id="card">
     <div class="logo" id="logo-wrap">
-      <img src="https://minio-api.abas.ph/company-logo/av.png" id="company-logo-img" alt="" style="max-width:80px;max-height:80px;object-fit:contain;border-radius:8px"/>
+      <img src="/api/company-logo" id="company-logo-img" alt="" style="max-width:80px;max-height:80px;object-fit:contain;border-radius:8px"/>
       <div id="logo-fallback" class="logo-fallback" style="display:none">🛡</div>
     </div>
     <div class="brand">AVPass ID Verification</div>
@@ -731,7 +861,7 @@ app.get('/verify/:token', (req, res) => {
       wrap.className = 'logo';
       var img = document.createElement('img');
       img.id = 'company-logo-img';
-      img.src = 'https://minio-api.abas.ph/company-logo/av.png';
+      img.src = '/api/company-logo';
       img.style.cssText = 'max-width:80px;max-height:80px;object-fit:contain;border-radius:8px';
       var fb = document.createElement('div');
       fb.className = 'logo-fallback';
@@ -776,15 +906,25 @@ app.get('/verify/:token', (req, res) => {
         }
 
         const badgeClass = data.isActive ? 'active' : 'inactive';
+        const badgeLabel = data.statusLabel || (data.isActive ? 'Active Employee' : 'No Longer Employed');
+        const empCodeHtml = data.empCode ? '<div class="emp-code">' + data.empCode + '</div>' : '';
         const companyHtml = data.company ? '<div class="company">' + data.company + '</div>' : '';
+        const statusNoteHtml = data.isActive
+          ? ''
+          : '<div class="status-note">This employee is no longer active in company records. Please do not honor this ID and contact HR if presented.</div>';
 
         setCard(
           '<div class="brand">AVPass ID Verification</div>' +
           photoHtml +
           '<div class="name">' + (data.name || '—') + '</div>' +
+          empCodeHtml +
           '<div class="position">' + (data.position || '') + '</div>' +
           companyHtml +
-          '<div class="badge ' + badgeClass + '"><div class="dot"></div>' + data.status + '</div>' +
+          '<div class="badge ' + badgeClass + '">' +
+            '<div class="badge-main"><div class="dot"></div><span>' + data.status + '</span></div>' +
+            '<div class="badge-sub">' + badgeLabel + '</div>' +
+          '</div>' +
+          statusNoteHtml +
           '<div class="footer">Verified · ' + new Date().toLocaleString() + '</div>'
         );
 
@@ -996,7 +1136,7 @@ app.post('/api/saved-ids', async (req, res) => {
   newEntry.abasEmployeeId = newEntry.abasEmployeeId || null;
   newEntry.active = true;
 
-  // Upload to MinIO bucket 'abas' under employees/employee-id folder
+  // Upload to Google Drive under /ABAS/avpass/employees/<employee-id>
   const empIdFolder = newEntry.empCode || newEntry.abasEmployeeId || newEntry.employeeName || 'unknown';
   const cleanedEmpId = String(empIdFolder)
     .toLowerCase()
@@ -1006,18 +1146,19 @@ app.post('/api/saved-ids', async (req, res) => {
     .replace(/^_|_$/g, '');
 
   const timestamp = Date.now();
+  const empFolderSegments = ['employees', cleanedEmpId];
 
   if (newEntry.frontImg && newEntry.frontImg.startsWith('data:')) {
-    newEntry.frontImg = await uploadBase64ToAbasMinio(newEntry.frontImg, `employees/${cleanedEmpId}/company_id_front_${timestamp}.png`, 'image/png');
+    newEntry.frontImg = await uploadBase64ToDrive(newEntry.frontImg, empFolderSegments, `company_id_front_${timestamp}.png`, 'image/png');
   }
   if (newEntry.backImg && newEntry.backImg.startsWith('data:')) {
-    newEntry.backImg = await uploadBase64ToAbasMinio(newEntry.backImg, `employees/${cleanedEmpId}/company_id_back_${timestamp}.png`, 'image/png');
+    newEntry.backImg = await uploadBase64ToDrive(newEntry.backImg, empFolderSegments, `company_id_back_${timestamp}.png`, 'image/png');
   }
   if (newEntry.avatarImg && newEntry.avatarImg.startsWith('data:')) {
-    newEntry.avatarImg = await uploadBase64ToAbasMinio(newEntry.avatarImg, `employees/${cleanedEmpId}/avatar_${timestamp}.png`, 'image/png');
+    newEntry.avatarImg = await uploadBase64ToDrive(newEntry.avatarImg, empFolderSegments, `avatar_${timestamp}.png`, 'image/png');
   }
   if (newEntry.signatureImg && newEntry.signatureImg.startsWith('data:')) {
-    newEntry.signatureImg = await uploadBase64ToAbasMinio(newEntry.signatureImg, `employees/${cleanedEmpId}/signature_${timestamp}.png`, 'image/png');
+    newEntry.signatureImg = await uploadBase64ToDrive(newEntry.signatureImg, empFolderSegments, `signature_${timestamp}.png`, 'image/png');
   }
 
   // Deactivate previous active saved IDs for the same employee
@@ -1057,18 +1198,19 @@ app.patch('/api/saved-ids/:id', async (req, res) => {
       .replace(/^_|_$/g, '');
 
     const timestamp = Date.now();
+    const empFolderSegments = ['employees', cleanedEmpId];
 
     if (updates.frontImg && updates.frontImg.startsWith('data:')) {
-      updates.frontImg = await uploadBase64ToAbasMinio(updates.frontImg, `employees/${cleanedEmpId}/company_id_front_${timestamp}.png`, 'image/png');
+      updates.frontImg = await uploadBase64ToDrive(updates.frontImg, empFolderSegments, `company_id_front_${timestamp}.png`, 'image/png');
     }
     if (updates.backImg && updates.backImg.startsWith('data:')) {
-      updates.backImg = await uploadBase64ToAbasMinio(updates.backImg, `employees/${cleanedEmpId}/company_id_back_${timestamp}.png`, 'image/png');
+      updates.backImg = await uploadBase64ToDrive(updates.backImg, empFolderSegments, `company_id_back_${timestamp}.png`, 'image/png');
     }
     if (updates.avatarImg && updates.avatarImg.startsWith('data:')) {
-      updates.avatarImg = await uploadBase64ToAbasMinio(updates.avatarImg, `employees/${cleanedEmpId}/avatar_${timestamp}.png`, 'image/png');
+      updates.avatarImg = await uploadBase64ToDrive(updates.avatarImg, empFolderSegments, `avatar_${timestamp}.png`, 'image/png');
     }
     if (updates.signatureImg && updates.signatureImg.startsWith('data:')) {
-      updates.signatureImg = await uploadBase64ToAbasMinio(updates.signatureImg, `employees/${cleanedEmpId}/signature_${timestamp}.png`, 'image/png');
+      updates.signatureImg = await uploadBase64ToDrive(updates.signatureImg, empFolderSegments, `signature_${timestamp}.png`, 'image/png');
     }
 
     data[idx] = { ...data[idx], ...updates };
